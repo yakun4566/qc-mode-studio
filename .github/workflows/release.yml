@@ -1,0 +1,54 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run offline checks
+        shell: pwsh
+        run: ./build.ps1
+      - name: Check tag against the executable
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Get-Item ./dist/QCModeStudio.exe).VersionInfo.ProductVersion
+          if ("v$version" -cne $env:GITHUB_REF_NAME) { throw "Tag and executable version differ" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+          path: dist
+      - name: Verify and publish portable files
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "QC Mode Studio $GITHUB_REF_NAME" \
+            --notes "Windows x64 · Bose QuietComfort Headphones (2023, 0x4075) · 简体中文 / English. Download QCModeStudio.exe or extract the portable ZIP. Unsigned. See README for compatibility and verification." \
+            QCModeStudio.exe QCModeStudio-*.zip SHA256SUMS.txt
