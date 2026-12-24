@@ -14,9 +14,9 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("QC Mode Studio")]
 [assembly: AssemblyProduct("QC Mode Studio")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("1.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 static class UI
 {
@@ -38,12 +38,71 @@ sealed class RfcommEndpoint : EndPoint
     public override SocketAddress Serialize() { return address; }
 }
 
+// BMAP Settings.VoicePrompts (1.3). STATUS contains capability bits that SET_GET must omit.
+sealed class VoicePrompts
+{
+    public static readonly string[] Languages = {
+        "English (UK)", "English (US)", "Français", "Italiano", "Deutsch", "Español (España)",
+        "Español (México)", "Português (Brasil)", "中文（普通话）", "한국어", "Русский", "Polski",
+        "עברית", "Türkçe", "Nederlands", "日本語", "粵語", "العربية", "Svenska", "Dansk",
+        "Norsk", "Suomi", "हिन्दी"
+    };
+
+    public bool Enabled, CanToggle, CanAnnounceBattery, AnnounceBattery;
+    public int Language;
+    public uint Supported;
+
+    public static VoicePrompts Parse(byte[] status)
+    {
+        if (status.Length != 5 && status.Length != 7) return null;
+        bool battery = status.Length == 7 && (status[5] & 1) != 0;
+        return new VoicePrompts {
+            Language = status[0] & 31,
+            Enabled = (status[0] & 32) != 0,
+            CanToggle = (status[0] & 128) != 0,
+            Supported = ((uint)status[1] << 24) | ((uint)status[2] << 16) | ((uint)status[3] << 8) | status[4],
+            CanAnnounceBattery = battery,
+            AnnounceBattery = battery && (status[6] & 1) != 0
+        };
+    }
+
+    public VoicePrompts Copy() { return (VoicePrompts)MemberwiseClone(); }
+
+    public bool Supports(int id)
+    {
+        return id >= 0 && id < Languages.Length && (Supported & (1u << id)) != 0;
+    }
+
+    public byte[] Payload()
+    {
+        byte value = (byte)((Enabled ? 32 : 0) | Language);
+        return CanAnnounceBattery ? new byte[] { value, (byte)(AnnounceBattery ? 1 : 0) } : new byte[] { value };
+    }
+
+    public bool Matches(VoicePrompts other)
+    {
+        return other != null && Enabled == other.Enabled && Language == other.Language
+            && CanAnnounceBattery == other.CanAnnounceBattery && AnnounceBattery == other.AnnounceBattery;
+    }
+
+    public void CheckWrite(VoicePrompts original, VoicePrompts live)
+    {
+        if (original == null || !original.Matches(live) || CanAnnounceBattery != live.CanAnnounceBattery
+            || (Enabled != live.Enabled && !live.CanToggle)
+            || (Language != live.Language && !live.Supports(Language))
+            || (AnnounceBattery != live.AnnounceBattery && !live.CanAnnounceBattery))
+            throw new InvalidDataException(UI.T("语音设置已变化或不受支持，请重新读取。", "Voice settings changed or unsupported. Reload the headset."));
+    }
+}
+
 sealed class Snapshot
 {
     public ulong Address;
     public string Firmware;
     public int Channel;
     public int Battery = -1;
+    public VoicePrompts Voice;
+    public byte[] VoiceStatus;
     public int Current = -1;
     public int Mask = -1;
     public int Flags = -1;
@@ -104,6 +163,7 @@ sealed class Snapshot
     public Snapshot Draft(int mask)
     {
         var copy = new Snapshot { Address = Address, Firmware = Firmware, Mask = mask, Minimum = Minimum };
+        if (Voice != null) copy.Voice = Voice.Copy();
         foreach (var s in Slots) copy.Slots[s[0]] = (byte[])s.Clone();
         return copy;
     }
@@ -160,6 +220,10 @@ sealed class Snapshot
         return true;
     }
 
+    public bool VoiceChanged(Snapshot original)
+    {
+        return Voice != null && !Voice.Matches(original.Voice);
+    }
 }
 
 static class BoseQc
@@ -202,14 +266,17 @@ static class BoseQc
         socket.SendTimeout = 2000;
     }
 
-    static byte[] ReadExactly(Socket socket, int size, Stopwatch timer)
+    static byte[] ReadExactly(Socket socket, int size, Stopwatch timer, bool optionalHeader = false)
     {
         byte[] data = new byte[size];
         for (int pos = 0; pos < size; )
         {
             int left = 4000 - (int)timer.ElapsedMilliseconds;
             if (left <= 0 || !socket.Poll(left * 1000, SelectMode.SelectRead))
+            {
+                if (optionalHeader && pos == 0) return null;
                 throw new IOException(UI.T("等待耳机响应超时。", "Timed out waiting for the headset."));
+            }
             int n = socket.Receive(data, pos, size - pos, SocketFlags.None);
             if (n == 0) throw new IOException(UI.T("耳机已断开连接。", "Headset disconnected."));
             pos += n;
@@ -217,20 +284,31 @@ static class BoseQc
         return data;
     }
 
-    // BMAP version, firmware, battery and AudioModes.GetAll. Each frame has a four-byte header.
+    // Read optional voice settings last so an unsupported query cannot hide the modes.
     internal static Snapshot ReadModes(Socket socket, ulong mac, int channel)
     {
         var result = new Snapshot { Address = mac, Channel = channel };
-        foreach (var request in new[] { new byte[]{0,1,1,0}, new byte[]{0,5,1,0}, new byte[]{2,2,1,0}, new byte[]{31,1,5,0} })
+        foreach (var request in new[] { new byte[]{0,1,1,0}, new byte[]{0,5,1,0}, new byte[]{2,2,1,0},
+            new byte[]{31,1,5,0}, new byte[]{1,3,1,0} })
         {
             if (socket.Send(request) != request.Length) throw new IOException(UI.T("查询未发完。", "Incomplete read request."));
             var timer = Stopwatch.StartNew();
             while (true)
             {
-                byte[] h = ReadExactly(socket, 4, timer);
+                byte[] h = ReadExactly(socket, 4, timer, request[0] == 1);
+                if (h == null) break;
                 byte[] data = ReadExactly(socket, h[3], timer);
                 if (h[0] != request[0] || (h[0] != 31 && h[1] != request[1])) continue;
                 int op = h[2] & 15;
+                if (h[0] == 1 && (op == 3 || op == 4 || op == 6))
+                {
+                    if (op == 3)
+                    {
+                        result.VoiceStatus = data;
+                        result.Voice = VoicePrompts.Parse(data);
+                    }
+                    break;
+                }
                 if (h[0] == 2 && (op == 3 || op == 4))
                 {
                     if (op == 3 && data.Length == 4 && data[0] <= 100) result.Battery = data[0];
@@ -270,10 +348,10 @@ static class BoseQc
         throw new IOException(UI.T("请检查耳机连接并退出手机端 Bose App。\r\n", "Check Bluetooth and close the Bose app on your phone.\r\n") + string.Join("    ", errors));
     }
 
-    static void WriteSetting(Socket socket, byte function, byte[] payload)
+    static void WriteSetting(Socket socket, byte block, byte function, byte[] payload)
     {
         byte[] request = new byte[4 + payload.Length];
-        request[0] = 31;
+        request[0] = block;
         request[1] = function;
         request[2] = 2; // SET_GET
         request[3] = (byte)payload.Length;
@@ -284,12 +362,17 @@ static class BoseQc
         {
             byte[] h = ReadExactly(socket, 4, timer);
             byte[] data = ReadExactly(socket, h[3], timer);
-            if (h[0] != 31 || h[1] != function) continue;
+            if (h[0] != block || h[1] != function) continue;
             int op = h[2] & 15;
             if (op == 4) throw new InvalidDataException(UI.T("耳机拒绝保存，错误码 ", "Settings rejected. Error ") + BitConverter.ToString(data));
             if (op == 6) return;
             if (op != 3) continue;
-            if (function == 6 && data.Length == 47) data = Snapshot.ModePayload(data);
+            if (block == 31 && function == 6 && data.Length == 47) data = Snapshot.ModePayload(data);
+            if (block == 1 && function == 3)
+            {
+                var voice = VoicePrompts.Parse(data);
+                if (voice != null) data = voice.Payload();
+            }
             if (!data.SequenceEqual(payload))
                 throw new InvalidDataException(UI.T("耳机返回的设置与保存内容不一致。", "Headset response differs from the requested settings."));
             return;
@@ -306,13 +389,15 @@ static class BoseQc
             Connect(socket, new RfcommEndpoint(original.Address, original.Channel));
             ApplyChanges(socket, original, draft);
         }
-        return VerifySaved(Read(), draft);
+        return VerifySaved(Read(), original, draft);
     }
 
-    internal static Snapshot VerifySaved(Snapshot actual, Snapshot draft)
+    internal static Snapshot VerifySaved(Snapshot actual, Snapshot original, Snapshot draft)
     {
         if (actual.Mask != draft.Mask || !actual.SameModes(draft))
             throw new InvalidDataException(UI.T("回读结果与预期不一致，请重新读取耳机。", "Verification failed. Read the headset again."));
+        if (draft.VoiceChanged(original) && !draft.Voice.Matches(actual.Voice))
+            throw new InvalidDataException(UI.T("语音提示回读不一致，请重新读取耳机。", "Voice prompt verification failed. Read the headset again."));
         return actual;
     }
 
@@ -322,6 +407,10 @@ static class BoseQc
         if (live.Mask != original.Mask || !live.SameModes(original))
             throw new InvalidDataException(UI.T("耳机配置已变化，本次未写入。请重新读取。", "Settings changed on the headset. Nothing written. Read again."));
 
+        var voice = draft.Voice;
+        bool changeVoice = draft.VoiceChanged(original);
+        if (changeVoice) voice.CheckWrite(original.Voice, live.Voice);
+
         bool edited = false;
         for (int i = 2; i < 4; i++)
         {
@@ -330,7 +419,7 @@ static class BoseQc
             if (payload.SequenceEqual(Snapshot.ModePayload(live.Slots[i]))) continue;
             if (live.Slots[i][3] != 1 || slot[0] != i || !Snapshot.Available(slot))
                 throw new InvalidDataException(UI.T("该位置不支持写入自定义模式。", "This slot cannot store a custom mode."));
-            WriteSetting(socket, 6, payload);
+            WriteSetting(socket, 31, 6, payload);
             edited = true;
         }
         // Mode creation may change the device's favorites. Read back before setting the list.
@@ -339,9 +428,12 @@ static class BoseQc
             live = ReadModes(socket, original.Address, original.Channel);
             if (!live.SameModes(draft))
                 throw new InvalidDataException(UI.T("自定义模式回读不一致，已停止保存。", "Custom mode verification failed. Save stopped."));
+            if (changeVoice) voice.CheckWrite(original.Voice, live.Voice);
         }
         if (draft.Mask != live.Mask)
-            WriteSetting(socket, 8, new byte[] { 4, (byte)draft.Mask });
+            WriteSetting(socket, 31, 8, new byte[] { 4, (byte)draft.Mask });
+        if (changeVoice)
+            WriteSetting(socket, 1, 3, voice.Payload());
     }
 
     [STAThread]
@@ -361,6 +453,12 @@ static class BoseQc
             Console.WriteLine("Firmware {0} / RFCOMM {1} / Flags {2:X2}", data.Firmware, data.Channel, data.Flags);
             Console.WriteLine("Current: {0} / Battery: {1} / Cycle mask: {2:X2}", Snapshot.Name(data.Slots[data.Current]),
                 data.Battery < 0 ? "?" : data.Battery + "%", data.Mask);
+            var voice = data.Voice;
+            if (data.VoiceStatus != null) Console.WriteLine("Voice status: " + BitConverter.ToString(data.VoiceStatus));
+            if (voice == null) Console.WriteLine("Voice prompts unavailable");
+            else Console.WriteLine("Voice prompts: {0} / Toggle: {1} / Language ID: {2} / Supported: {3:X8} / Battery prompt: {4}",
+                voice.Enabled, voice.CanToggle, voice.Language, voice.Supported,
+                voice.CanAnnounceBattery ? voice.AnnounceBattery.ToString() : "unavailable");
             foreach (var s in data.Slots)
                 Console.WriteLine("{0}  {1}  Cycle={2}  ANC={3}  Wind={4}", s[0], Snapshot.Name(s), s[5] == 1,
                     s[46] == 1 ? "auto" : (10 - s[42]).ToString(), s[46] == 1);

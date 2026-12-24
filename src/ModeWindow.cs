@@ -11,6 +11,9 @@ sealed class ModeWindow : Form
     readonly ComboBox[] names = new ComboBox[4];
     readonly TrackBar[] strength = new TrackBar[4];
     readonly ModeCheck[] wind = new ModeCheck[4];
+    readonly ModeCheck prompts = new ModeCheck(true);
+    readonly ModePicker spokenLanguage = new ModePicker();
+    readonly ModeCheck batteryPrompt = new ModeCheck(true);
     readonly ActionButton language = new ActionButton();
     readonly ActionButton reload = new ActionButton();
     readonly ActionButton save = new ActionButton { Primary = true };
@@ -45,9 +48,9 @@ sealed class ModeWindow : Form
         AutoScaleMode = AutoScaleMode.None;
         using (var g = CreateGraphics()) scale = g.DpiX / 96f;
         var screen = Screen.FromControl(this).WorkingArea;
-        ClientSize = new Size(Math.Min(Px(852), screen.Width - 24), Math.Min(Px(664), screen.Height - 50));
+        ClientSize = new Size(Math.Min(Px(852), screen.Width - 24), Math.Min(Px(736), screen.Height - 50));
         AutoScroll = true;
-        AutoScrollMinSize = new Size(Px(852), Px(664));
+        AutoScrollMinSize = new Size(Px(852), Px(736));
 
         Place(language, 716, 16, 110, 34);
         language.Click += (sender, e) => {
@@ -79,8 +82,15 @@ sealed class ModeWindow : Form
             Place(filter, 690, y + 10, 48, 34);
             filter.CheckedChanged += (sender, e) => Preview();
         }
-        Place(reload, 546, 598, 116, 42);
-        Place(save, 674, 598, 152, 42);
+        Place(prompts, 181, 605, 48, 34);
+        spokenLanguage.ItemHeight = Px(24);
+        Place(spokenLanguage, 355, 608, 203, 28);
+        Place(batteryPrompt, 752, 605, 48, 34);
+        prompts.CheckedChanged += (sender, e) => Preview();
+        spokenLanguage.SelectedIndexChanged += (sender, e) => Preview();
+        batteryPrompt.CheckedChanged += (sender, e) => Preview();
+        Place(reload, 546, 670, 116, 42);
+        Place(save, 674, 670, 152, 42);
         save.Enabled = false;
         reload.Click += (sender, e) => Run(false);
         save.Click += (sender, e) => Run(true);
@@ -95,6 +105,9 @@ sealed class ModeWindow : Form
         language.Text = T("English", "简体中文");
         reload.Text = T("重新读取", "Reload");
         save.Text = T("保存到耳机", "Save to headset");
+        prompts.AccessibleName = T("耳机语音提示", "Voice prompts");
+        spokenLanguage.AccessibleName = T("播报语言", "Language");
+        batteryPrompt.AccessibleName = T("开机电量播报", "Battery at startup");
         for (int i = 0; i < 4; i++)
         {
             string id = T("模式 ", "Mode ") + (i + 1);
@@ -195,6 +208,13 @@ sealed class ModeWindow : Form
         TextAt(g, T("风噪滤除开启时，耳机会自动调节降噪。取消勾选只会将模式移出循环。",
             "Wind Block manages noise cancellation automatically. Unchecking a mode keeps its settings."),
             13, muted, 29, 559, 798, 31);
+        Artwork.Round(g, Artwork.Edge, 25, 591, 802, 62, 15);
+        Artwork.Round(g, Color.White, 26, 592, 800, 60, 14);
+        TextAt(g, prompts.AccessibleName, 16, ink, 47, 591, 134, 62, true);
+        TextAt(g, spokenLanguage.AccessibleName, 14, muted, 266, 591, 87, 62);
+        bool unavailable = loaded && (snapshot.Voice == null || !snapshot.Voice.CanAnnounceBattery);
+        TextAt(g, unavailable ? T("电量播报不可用", "Battery prompt N/A") : batteryPrompt.AccessibleName,
+            14, muted, 593, 591, 158, 62);
         DrawStatus(g);
     }
 
@@ -215,7 +235,7 @@ sealed class ModeWindow : Form
         using (var brush = new SolidBrush(color))
         using (var font = new Font(Font.FontFamily, 13, FontStyle.Regular, GraphicsUnit.Pixel))
         using (var fmt = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
-            g.DrawString(message, font, brush, new RectangleF(29,590,506,58), fmt);
+            g.DrawString(message, font, brush, new RectangleF(29,662,506,58), fmt);
     }
 
     int Selection()
@@ -229,6 +249,13 @@ sealed class ModeWindow : Form
     Snapshot Pending()
     {
         var draft = snapshot.Draft(Selection());
+        if (draft.Voice != null)
+        {
+            draft.Voice.Enabled = prompts.Checked;
+            draft.Voice.AnnounceBattery = batteryPrompt.Checked;
+            int id = Array.IndexOf(VoicePrompts.Languages, (string)spokenLanguage.SelectedItem);
+            if (id >= 0) draft.Voice.Language = id;
+        }
         for (int i = 2; i < 4; i++)
         {
             if (!names[i].Enabled) continue;
@@ -253,7 +280,7 @@ sealed class ModeWindow : Form
             strength[i].Enabled = wind[i].Enabled && !wind[i].Checked;
         }
         draft = Pending();
-        dirty = draft.Mask != snapshot.Mask || !draft.SameModes(snapshot);
+        dirty = draft.Mask != snapshot.Mask || !draft.SameModes(snapshot) || draft.VoiceChanged(snapshot);
         if (dirty) verified = false;
         validation = draft.SelectionError();
         if (dirty && Snapshot.Available(draft.Slots[2]) && Snapshot.Available(draft.Slots[3])
@@ -269,6 +296,22 @@ sealed class ModeWindow : Form
         busy = true;
         snapshot = data;
         lastRead = DateTime.Now;
+        var voice = data.Voice;
+        prompts.Enabled = voice != null && voice.CanToggle;
+        prompts.Checked = voice != null && voice.Enabled;
+        batteryPrompt.Enabled = voice != null && voice.CanAnnounceBattery;
+        batteryPrompt.Checked = voice != null && voice.AnnounceBattery;
+        spokenLanguage.Items.Clear();
+        if (voice == null) spokenLanguage.Items.Add("—");
+        else
+        {
+            int current = voice.Language;
+            spokenLanguage.Items.Add(current < VoicePrompts.Languages.Length ? VoicePrompts.Languages[current] : "#" + current);
+            for (int id = 0; id < VoicePrompts.Languages.Length; id++)
+                if (id != current && voice.Supports(id)) spokenLanguage.Items.Add(VoicePrompts.Languages[id]);
+        }
+        spokenLanguage.SelectedIndex = 0;
+        spokenLanguage.Enabled = spokenLanguage.Items.Count > 1;
         foreach (var s in data.Slots)
         {
             int i = s[0];
@@ -312,6 +355,7 @@ sealed class ModeWindow : Form
         verified = dirty = false;
         failure = validation = null;
         language.Enabled = reload.Enabled = save.Enabled = false;
+        prompts.Enabled = spokenLanguage.Enabled = batteryPrompt.Enabled = false;
         foreach (var box in choices) box.Enabled = false;
         for (int i = 2; i < 4; i++) names[i].Enabled = wind[i].Enabled = strength[i].Enabled = false;
         Invalidate();
@@ -326,6 +370,8 @@ sealed class ModeWindow : Form
         {
             if (IsDisposed) return;
             snapshot = draft = null;
+            prompts.Checked = batteryPrompt.Checked = false;
+            spokenLanguage.Items.Clear();
             foreach (var box in choices) box.Checked = false;
             for (int i = 2; i < 4; i++) { names[i].Items.Clear(); wind[i].Checked = false; }
             failure = ex.Message;

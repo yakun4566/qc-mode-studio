@@ -13,6 +13,12 @@ Choose which listening modes the **left earcup button** cycles through on Bose Q
 3. Pick a name in a custom slot, adjust the slider, or enable Wind Block. Click **Save to headset**. The app reconnects and verifies the stored values.
 4. Press the left action button to try the cycle. To return to two modes, select only Quiet and Aware and save. The headset keeps the other modes and their settings.
 
+## Headset voice prompts (v1.1.0)
+
+Choose a spoken language such as **中文（普通话）** (Mandarin) in the **Voice prompts** row, make sure prompts are on, then select **Save to headset**. The app reconnects and checks the saved settings. Voice-only changes leave modes and the button cycle untouched. The top-right language button only changes the app interface.
+
+The headset reports available languages and whether each switch, including the startup battery announcement, can be changed. If Mandarin is missing, use `--read` below and check the `Voice status` and `Voice prompts` lines. Mode editing remains available when the voice query is unsupported.
+
 ## Compatibility and behavior
 
 - Targets **Bose QuietComfort Headphones (2023)**, product ID `0x4075`. Device reads tested on Windows 10 x64 with firmware 1.0.6. Other firmware versions are unverified. The older QC45, Ultra models, earbuds, and computers paired with multiple matching headsets are unsupported.

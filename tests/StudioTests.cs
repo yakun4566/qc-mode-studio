@@ -29,6 +29,7 @@ static class StudioTests
     static Snapshot Sample()
     {
         var data = new Snapshot { Firmware = "1.0.6", Battery = 82, Current = 2, Flags = 9, Mask = 7 };
+        data.Voice = VoicePrompts.Parse(new byte[]{0xE1,0,0,1,2,1,1});
         for (byte i = 0; i < 4; i++)
         {
             byte[] s = new byte[47];
@@ -50,6 +51,14 @@ static class StudioTests
         output.Write(payload);
     }
 
+    static void SendVoice(BinaryWriter writer, VoicePrompts voice)
+    {
+        if (voice == null) { Send(writer,1,3,4,5); return; }
+        byte flags = (byte)(0x80 | (voice.Enabled ? 0x20 : 0) | voice.Language);
+        if (!voice.CanAnnounceBattery) Send(writer,1,3,3,flags,0,0,1,2);
+        else Send(writer,1,3,3,flags,0,0,1,2,1,(byte)(voice.AnnounceBattery ? 1 : 0));
+    }
+
     static int Serve(TcpListener listener, Snapshot live, string scenario)
     {
         int writes = 0;
@@ -69,6 +78,22 @@ static class StudioTests
                     Send(writer,0,h[1],3,49,46,48,46,54);
                 else if (h.SequenceEqual(new byte[]{2,2,1,0}))
                     Send(writer,2,2,3,82,255,255,0);
+                else if (h.SequenceEqual(new byte[]{1,3,1,0}))
+                    SendVoice(writer, live.Voice);
+                else if (h.SequenceEqual(new byte[]{1,3,2,2}) || h.SequenceEqual(new byte[]{1,3,2,1}))
+                {
+                    writes++;
+                    if (scenario == "voice rejected") { Send(writer,1,3,4,8); continue; }
+                    var expected = scenario == "voice short" ? new byte[]{0x28} :
+                        scenario == "voice switches" ? new byte[]{1,0} : new byte[]{0x28,1};
+                    if (!data.SequenceEqual(expected)) throw new Exception("Unexpected voice payload");
+                    live.Voice.Language = data[0] & 31;
+                    live.Voice.Enabled = (data[0] & 32) != 0;
+                    if (data.Length == 2) live.Voice.AnnounceBattery = data[1] == 1;
+                    if (scenario == "voice wrong ack") live.Voice.Language = 1;
+                    SendVoice(writer,live.Voice);
+                    if (scenario == "voice wrong readback") live.Voice.Language = 1;
+                }
                 else if (h.SequenceEqual(new byte[]{31,1,5,0}))
                 {
                     Send(writer,31,2,3,2,2,0,0,0,9);
@@ -110,8 +135,19 @@ static class StudioTests
     {
         var original = Sample();
         var live = Sample();
-        var draft = original.Draft(scenario == "implicit favorite" ? 7 : 15);
-        draft.Edit(3,11,5,false);
+        if (scenario == "unsupported voice") original.Voice = live.Voice = null;
+        if (scenario == "voice short")
+        {
+            original.Voice.CanAnnounceBattery = live.Voice.CanAnnounceBattery = false;
+            original.Voice.AnnounceBattery = live.Voice.AnnounceBattery = false;
+        }
+        bool voiceOnly = scenario.StartsWith("voice ");
+        var draft = original.Draft(voiceOnly || scenario == "implicit favorite" ? 7 : 15);
+        if (!voiceOnly) draft.Edit(3,11,5,false);
+        if (scenario == "voice switches") draft.Voice.Enabled = draft.Voice.AnnounceBattery = false;
+        else if (voiceOnly || scenario == "combined") draft.Voice.Language = 8;
+        if (scenario == "voice stale") live.Voice.Enabled = false;
+        if (scenario == "voice unavailable language") draft.Voice.Language = 15;
         if (scenario == "both custom slots") draft.Edit(2,0,7,false);
         if (scenario == "stale") live.Edit(2,8,10,true);
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -126,7 +162,7 @@ static class StudioTests
                 Action operation = () => {
                     BoseQc.ApplyChanges(peer.Client, original, draft);
                     var actual = BoseQc.ReadModes(peer.Client, 0, 8);
-                    BoseQc.VerifySaved(actual, draft);
+                    BoseQc.VerifySaved(actual, original, draft);
                     if (actual.Battery != 82) throw new Exception("Battery did not parse");
                 };
                 if (reject) Reject(operation,scenario); else operation();
@@ -160,7 +196,7 @@ static class StudioTests
                         c.DrawToBitmap(layer,new Rectangle(Point.Empty,c.Size));
                         var picker = c as ModePicker;
                         // Hidden native combos skip the parent WM_DRAWITEM callback.
-                        if (picker != null)
+                        if (picker != null && picker.SelectedIndex >= 0)
                         using (var item = Graphics.FromImage(layer))
                             picker.DrawName(item, new Rectangle(2,2,c.Width-SystemInformation.VerticalScrollBarWidth-5,
                                 c.Height-4),picker.SelectedIndex,false);
@@ -180,11 +216,19 @@ static class StudioTests
             foreach (Control c in window.Controls) GC.KeepAlive(c.Handle);
             window.Display(Sample());
             var names = window.Controls.OfType<ModePicker>().OrderBy(c => c.Top).ToArray();
-            var boxes = window.Controls.OfType<ModeCheck>().OrderBy(c => c.Left).ThenBy(c => c.Top).ToArray();
+            var boxes = window.Controls.OfType<ModeCheck>().Where(c => c.AccessibleName.StartsWith("Mode "))
+                .OrderBy(c => c.Left).ThenBy(c => c.Top).ToArray();
             var sliders = window.Controls.OfType<TrackBar>().OrderBy(c => c.Top).ToArray();
             var save = window.Controls.OfType<ActionButton>().Single(c => c.Primary);
             Assert(!save.Enabled && boxes[2].Checked && !boxes[3].Enabled, "initial cycle and empty slot");
             Assert(boxes[4].Checked && !sliders[0].Enabled, "wind disables slider");
+            var prompts = window.Controls.OfType<ModeCheck>().Single(c => c.AccessibleName == "Voice prompts");
+            var battery = window.Controls.OfType<ModeCheck>().Single(c => c.AccessibleName == "Battery at startup");
+            Assert(prompts.Checked && battery.Checked && names[2].Items.Count == 2, "voice capabilities");
+            names[2].SelectedItem = "中文（普通话）";
+            Assert(save.Enabled && UI.English, "Mandarin independent of UI language");
+            names[2].SelectedIndex = 0;
+            Assert(!save.Enabled, "restore voice language");
             names[1].SelectedItem = "Commute";
             Assert(!save.Enabled, "duplicate name");
             names[1].SelectedItem = "Work";
@@ -197,6 +241,10 @@ static class StudioTests
             Assert(sliders[0].Enabled && save.Enabled, "manual control after wind is disabled");
             for (int i = 0; i < 3; i++) boxes[i].Checked = false;
             Assert(!save.Enabled, "empty cycle blocked in editor");
+            var unsupported = Sample();
+            unsupported.Voice = null;
+            window.Display(unsupported);
+            Assert(!prompts.Enabled && !battery.Enabled && !names[2].Enabled && boxes[0].Enabled, "modes available without voice");
         }
     }
 
@@ -207,6 +255,14 @@ static class StudioTests
         Application.SetCompatibleTextRenderingDefault(false);
         if (args.Contains("--screenshots")) { Render(false); Render(true); return; }
         var data = Sample();
+        Assert(data.Voice.Enabled && data.Voice.CanToggle && data.Voice.Language == 1 && data.Voice.Supports(8)
+            && !data.Voice.Supports(15) && data.Voice.AnnounceBattery, "voice status and supported language mask");
+        var locked = VoicePrompts.Parse(new byte[]{0x41,0,0,0x81,2,0,1});
+        Assert(!locked.CanToggle && !locked.CanAnnounceBattery && locked.Supports(15), "read-only switches");
+        var changed = locked.Copy();
+        changed.Enabled = true;
+        Reject(() => changed.CheckWrite(locked,locked),"locked prompt switch");
+        Assert(VoicePrompts.Parse(new byte[3]) == null, "unknown voice status");
         Assert(!Snapshot.Available(data.Slots[3]),"empty custom slot despite retained flag");
         Assert(data.Draft(0).SelectionError()!=null,"empty selection");
         Assert(data.Draft(15).SelectionError()!=null,"cannot include blank slot");
@@ -235,6 +291,16 @@ static class StudioTests
         Exchange("implicit favorite",2);
         Exchange("favorites rejected",2,true);
         Exchange("wrong mask readback",2,true);
+        Exchange("voice Mandarin",1);
+        Exchange("voice switches",1);
+        Exchange("voice short",1);
+        Exchange("voice stale",0,true);
+        Exchange("voice unavailable language",0,true);
+        Exchange("voice rejected",1,true);
+        Exchange("voice wrong ack",1,true);
+        Exchange("voice wrong readback",1,true);
+        Exchange("unsupported voice",2);
+        Exchange("combined",3);
         CheckEditor();
         Console.WriteLine("Passed " + checks + " checks");
     }
